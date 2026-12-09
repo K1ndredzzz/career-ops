@@ -75,7 +75,7 @@ import { isResolverFailure, dnsPacingStats } from './providers/_dns-cache.mjs';
 import greenhouse from './providers/greenhouse.mjs';
 import lever from './providers/lever.mjs';
 import ashby from './providers/ashby.mjs';
-import workday, { WORKDAY_TRUNCATED_REASON } from './providers/workday.mjs';
+import workday, { WORKDAY_CONCURRENCY, WORKDAY_TRUNCATED_REASON } from './providers/workday.mjs';
 import icims from './providers/icims.mjs';
 import bamboohr from './providers/bamboohr.mjs';
 import paylocity, { boardUrl as paylocityBoardUrl } from './providers/paylocity.mjs';
@@ -233,7 +233,11 @@ export function checkpointMismatch(cp, opts) {
   if (!cp) return 'missing checkpoint';
   const reasons = [];
 
-  if (opts?.shuffle) {
+  // The interrupted run's shuffle counts as much as this run's: a sweep that
+  // sampled a shuffled list cannot be continued in any order (#8723).
+  if (cp.shuffle) {
+    reasons.push('the checkpoint was written by a --shuffle sweep, which cannot be resumed (order is not reproducible)');
+  } else if (opts?.shuffle) {
     reasons.push('--shuffle is set (order is not reproducible)');
   }
 
@@ -626,6 +630,11 @@ export const SOURCES = {
   },
   workday: {
     provider: workday,
+    // The provider lets WORKDAY_CONCURRENCY requests out at a time. One board
+    // more than that fills the slot a board leaves idle between its pages;
+    // more boards only queue for a request slot, and the queue time counts
+    // against each board's COMPANY_TIMEOUT_MS.
+    concurrency: WORKDAY_CONCURRENCY + 1,
     dataset: `${DATASET_BASE}/workday_companies.json`,
     // Dataset entries are "tenant|instance|site" triples.
     toEntry: (line) => {
@@ -1928,7 +1937,10 @@ export function resumeRejected(cp, opts, filters, { freshOnMismatch = false } = 
     console.error(`⚠️  Checkpoint at ${CHECKPOINT_PATH} does not match this run (${why}). Starting a fresh sweep. The checkpoint will be overwritten.`);
     return true;
   }
-  if (mismatch && changed.length > 0) {
+  if (cp?.shuffle) {
+    // No flags make this checkpoint resumable, so do not suggest rerunning with the original ones.
+    console.error(`Error: checkpoint cannot be resumed (${why}) — pass --resume-if-compatible to start fresh, or delete ${CHECKPOINT_PATH} to start fresh.`);
+  } else if (mismatch && changed.length > 0) {
     console.error(`Error: checkpoint was written with different settings (${mismatch}; portals.yml ${changed.join(', ')} changed) — rerun with matching flags and filters, pass --resume-if-compatible to start fresh on mismatch, or delete ${CHECKPOINT_PATH} to start fresh.`);
   } else if (mismatch) {
     console.error(`Error: checkpoint was written with different settings (${mismatch}) — rerun with the original flags, pass --resume-if-compatible to start fresh on mismatch, or delete ${CHECKPOINT_PATH} to start fresh.`);
@@ -2374,6 +2386,8 @@ async function main() {
     ats: opts.ats,
     limit: opts.limit === Infinity ? null : opts.limit,
     includeUndated: opts.includeUndated,
+    // Recorded only when set, so an unshuffled sweep's checkpoint keeps its shape.
+    ...(opts.shuffle ? { shuffle: true } : {}),
     filters,
     completedSources: [...completedSources],
     ...(parkedSources.size || carriedCurrent.size
